@@ -39,6 +39,7 @@
 #include <Adafruit_AHTX0.h>
 #include <ArduinoJson.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266HTTPUpdateServer.h>
 #include <LittleFS.h>
 #include <ArduinoOTA.h>
 #include <ESP8266mDNS.h>
@@ -88,9 +89,10 @@ struct RTCCrashInfo
     uint32_t resetCount; // reinicios anómalos consecutivos
     uint32_t reason;     // rst_reason del SDK (0=power-on, 2=excepción, ...)
     uint32_t exccause;   // causa de excepción (solo válida si reason==2)
-    char lastMsg[76];    // último mensaje de log antes del crash
+    char lastMsg[72];    // último mensaje de log antes del crash
+    uint32_t fastCrashes; // crashes consecutivos a < BOOT_STABLE_MS del arranque (→ modo rescate)
     uint32_t crc;        // suma de comprobación sencilla
-    // Total: 4+4+4+4+76+4 = 96 bytes
+    // Total: 4+4+4+4+72+4+4 = 96 bytes
 };
 
 static RTCCrashInfo gCrashInfo; // buffer vivo: se reescribe en cada log
@@ -273,6 +275,7 @@ Adafruit_AHTX0 aht;
 BearSSL::WiFiClientSecure wifiClient;
 PubSubClient mqtt(wifiClient);
 ESP8266WebServer webServer(80);
+ESP8266HTTPUpdateServer httpUpdater; // /update: subir firmware.bin desde el navegador (AP, STA y rescate)
 DNSServer dnsServer; // captive portal en modo AP
 
 bool littleFSok = false;
@@ -329,6 +332,30 @@ unsigned long tMqtt = 0;
 unsigned long tRecon = 0;
 unsigned long tWifiLost = 0;
 bool wifiWasLost = false;
+
+/* ─── Reconexión STA tras caída (modo normal, !modeAP) ────────
+ * Backoff 3→10→30→60 min. Solo se reinicia tras STA_STABLE_MS conectado,
+ * así las conexiones que se caen enseguida hacen subir el intervalo solas. */
+#define STA_STABLE_MS 600000UL     // 10 min conectado seguidos → backoff a 0
+#define STA_TRY_MS 20000UL         // duración máxima de un intento
+#define STA_BUSY_RETRY_MS 60000UL  // posponer 1 min si hay alguien en el AP
+static const uint32_t kStaBackoffMs[] = {180000UL, 600000UL, 1800000UL, 3600000UL};
+#define STA_BACKOFF_N (sizeof(kStaBackoffMs) / sizeof(kStaBackoffMs[0]))
+uint8_t gStaBackoffIdx = 0;
+unsigned long tStaUp = 0;    // desde cuándo está conectado (estable)
+unsigned long tStaNext = 0;  // próximo intento
+unsigned long tStaTry = 0;   // inicio del intento en curso
+bool gStaTrying = false;
+
+/* ─── MQTT: backoff entre intentos (5 s → 60 s) ───────────────*/
+unsigned long gMqttRetryMs = INTERVAL_RECONNECT;
+
+/* ─── Modo rescate: solo AP + /update + OTA ───────────────────*/
+#define RESCUE_CRASH_LIMIT 3       // crashes rápidos seguidos para entrar
+#define BOOT_STABLE_MS 120000UL    // un arranque que dura 2 min se considera estable
+#define RESCUE_MAX_MS 3600000UL    // tras 1 h (sin clientes en el AP) reinicia a modo normal
+bool gRescueMode = false;
+bool gBootStable = false;
 
 /* ─── Guardado diferido de config (menos escrituras en flash) ─*/
 bool gCfgDirty = false;
@@ -658,8 +685,76 @@ void startApMode()
     delay(100);
     dnsServer.start(53, "*", WiFi.softAPIP());
     tApReconnect = millis();
+    gStaTrying = false;
+    tStaNext = millis() + kStaBackoffMs[gStaBackoffIdx];
     LOG_PRINTF_P(PSTR("AP activo: %s  IP: %s\n"),
                  AP_SSID, WiFi.softAPIP().toString().c_str());
+}
+
+/**
+ * Reconexión no bloqueante a la WiFi (solo AP por fallo, !modeAP).
+ * El AP sigue activo durante el intento (WIFI_AP_STA). Si alguien entra al
+ * AP (web, espota, /update) el intento se aborta sin penalizar el backoff.
+ */
+void staRecoverTick()
+{
+    unsigned long now = millis();
+    bool busy = WiFi.softAPgetStationNum() > 0;
+
+    if (!gStaTrying)
+    {
+        if ((long)(now - tStaNext) < 0)
+            return;
+        if (busy)
+        {
+            tStaNext = now + STA_BUSY_RETRY_MS;
+            return;
+        }
+        LOG_PRINTF_P(PSTR("AP: reintento WiFi (paso %u)...\n"), (unsigned)gStaBackoffIdx);
+        WiFi.mode(WIFI_AP_STA);
+        WiFi.softAP(AP_SSID, SECRET_AP_PASS); // sin clientes: no corta a nadie
+        WiFi.begin();
+        tStaTry = now;
+        gStaTrying = true;
+        return;
+    }
+
+    if (WiFi.status() == WL_CONNECTED)
+    {
+        if (busy)
+            return; // conectado, pero alguien usa el AP: no lo apagamos todavía
+        LOG_PRINT(F("WiFi recuperado: "));
+        LOG_PRINTLN(WiFi.localIP().toString().c_str());
+        WiFi.mode(WIFI_STA); // apaga el AP; sin reiniciar (el relé no pasa por OFF)
+        dnsServer.stop();
+        gApMode = false;
+        wifiWasLost = false;
+        gStaTrying = false;
+        tStaUp = now;
+        MDNS.notifyAPChange();
+        configTzTime(MY_TZ, MY_NTP_SERVER); // fuerza resincronizar la hora
+        return;
+    }
+
+    if (busy || now - tStaTry >= STA_TRY_MS)
+    {
+        WiFi.disconnect(false);
+        WiFi.mode(WIFI_AP);
+        gStaTrying = false;
+        if (busy)
+        {
+            LOG_PRINTLN(F("AP: intento abortado (cliente en el AP)."));
+            tStaNext = now + STA_BUSY_RETRY_MS;
+        }
+        else
+        {
+            if (gStaBackoffIdx < STA_BACKOFF_N - 1)
+                gStaBackoffIdx++;
+            tStaNext = now + kStaBackoffMs[gStaBackoffIdx];
+            LOG_PRINTF_P(PSTR("AP: sin WiFi, próximo intento en %lu min.\n"),
+                         (unsigned long)(kStaBackoffMs[gStaBackoffIdx] / 60000UL));
+        }
+    }
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -935,31 +1030,51 @@ void mqttCallback(char *topic, byte *payload, unsigned int len)
     }
     else if (strcmp(topic, T_SET_THRESH1) == 0)
     {
-        gThresh1 = constrain(atof(msg), 1.0f, 6.0f);
-        saveConfigLater();
-        evaluateAuto();
+        float v = constrain(atof(msg), 1.0f, 6.0f);
+        if (v != gThresh1) // los retenidos se re-entregan en cada conexión: no escribir flash en balde
+        {
+            gThresh1 = v;
+            saveConfigLater();
+            evaluateAuto();
+        }
     }
     else if (strcmp(topic, T_SET_THRESH2) == 0)
     {
-        gThresh2 = constrain(atof(msg), 0.0f, 100.0f);
-        saveConfigLater();
-        evaluateAuto();
+        float v = constrain(atof(msg), 0.0f, 100.0f);
+        if (v != gThresh2)
+        {
+            gThresh2 = v;
+            saveConfigLater();
+            evaluateAuto();
+        }
     }
     else if (strcmp(topic, T_SET_THRESH3) == 0)
     {
-        gThresh3 = constrain(atof(msg), 0.0f, 100.0f);
-        saveConfigLater();
-        evaluateAuto();
+        float v = constrain(atof(msg), 0.0f, 100.0f);
+        if (v != gThresh3)
+        {
+            gThresh3 = v;
+            saveConfigLater();
+            evaluateAuto();
+        }
     }
     else if (strcmp(topic, T_SET_TIMER_ON) == 0)
     {
-        gTimerOnMin = (uint16_t)constrain(atoi(msg), 0, 1440);
-        saveConfigLater();
+        uint16_t v = (uint16_t)constrain(atoi(msg), 0, 1440);
+        if (v != gTimerOnMin)
+        {
+            gTimerOnMin = v;
+            saveConfigLater();
+        }
     }
     else if (strcmp(topic, T_SET_TIMER_OFF) == 0)
     {
-        gTimerOffMin = (uint16_t)constrain(atoi(msg), 0, 1440);
-        saveConfigLater();
+        uint16_t v = (uint16_t)constrain(atoi(msg), 0, 1440);
+        if (v != gTimerOffMin)
+        {
+            gTimerOffMin = v;
+            saveConfigLater();
+        }
     }
     else if (strcmp(topic, T_SET_MODEAP) == 0)
     {
@@ -978,13 +1093,23 @@ void mqttCallback(char *topic, byte *payload, unsigned int len)
         int i = topic[strlen(T_SCHED_PREFIX)] - '0'; // calcular antes de cualquier publish
         if (i >= 0 && i < MAX_SCHEDULES)
         {
+            bool changed = false; // retenidos re-entregados idénticos: no tocar flash
             if (strcmp(msg, "ON") == 0 || strcmp(msg, "OFF") == 0)
             {
-                gSched[i].enabled = (msg[1] == 'N');
+                bool en = (msg[1] == 'N');
+                if (en != gSched[i].enabled)
+                {
+                    gSched[i].enabled = en;
+                    changed = true;
+                }
             }
             else if (msg[0] == '\0')
             {
-                memset(&gSched[i], 0, sizeof(Schedule));
+                if (gSched[i].expr[0] != '\0' || gSched[i].enabled)
+                {
+                    memset(&gSched[i], 0, sizeof(Schedule));
+                    changed = true;
+                }
             }
             else
             {
@@ -992,15 +1117,22 @@ void mqttCallback(char *topic, byte *payload, unsigned int len)
                 if (parseSchedule(msg, tmp))
                 {
                     tmp.enabled = true;
-                    gSched[i] = tmp;
+                    if (!gSched[i].enabled || strcmp(tmp.expr, gSched[i].expr) != 0)
+                    {
+                        gSched[i] = tmp;
+                        changed = true;
+                    }
                 }
                 else
                 {
                     LOG_PRINTLN(F("MQTT: cron inválido"));
                 }
             }
-            saveConfigLater();
-            evaluateAuto();
+            if (changed)
+            {
+                saveConfigLater();
+                evaluateAuto();
+            }
         }
     }
     publishAll();
@@ -1014,7 +1146,7 @@ bool mqttReconnect()
     if (mqtt.connected())
         return true;
     unsigned long now = millis();
-    if (now - tRecon < INTERVAL_RECONNECT)
+    if (now - tRecon < gMqttRetryMs)
         return false;
     tRecon = now;
     if (cfgHost[0] == '\0')
@@ -1033,6 +1165,7 @@ bool mqttReconnect()
     if (ok)
     {
         LOG_PRINTLN(F("MQTT OK."));
+        gMqttRetryMs = INTERVAL_RECONNECT;
         mqtt.publish(T_STATUS, "online", true);
 
         mqtt.subscribe(T_SET_RELAY);
@@ -1049,6 +1182,7 @@ bool mqttReconnect()
     else
     {
         LOG_PRINTF_P(PSTR("MQTT error %d\n"), mqtt.state());
+        gMqttRetryMs = min(gMqttRetryMs * 2, 60000UL);
     }
     return ok;
 }
@@ -1124,7 +1258,7 @@ Campo vacío + ✓ = borrar. Solo en modo AUTO.</small>
 <h3>Logs &amp; Sistema</h3>
 <div id="crash-info"></div>
 Heap: <span id="vheap">–</span><br>
-<a href="/log" target="_blank">Ver log</a>
+<a href="/log" target="_blank">Ver log</a> &middot; <a href="/update">Actualizar firmware</a>
 
 <h3>Red WiFi</h3>
 IP: <span id="vip-sta">–</span><br>
@@ -1267,7 +1401,7 @@ function wifiPortal(){
 }
 buildSched(); refresh(); setInterval(refresh,8000);
 loadCrashInfo();
-</script><br>v2.1</body></html>
+</script><br>v2.2</body></html>
 )html";
 
 void handleRoot()
@@ -2211,6 +2345,25 @@ void handleTestWifiStatus()
 }
 
 /* ══════════════════════════════════════════════════════════
+   Modo rescate: página mínima (el resto de rutas: /update, /log, /api/crash)
+   ══════════════════════════════════════════════════════════ */
+void handleRescueRoot()
+{
+    webServer.send(200, "text/html",
+                   F("<!DOCTYPE html><html lang=\"es\"><head>"
+                     "<meta charset=\"UTF-8\">"
+                     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                     "<title>Extractor – Rescate</title></head><body>"
+                     "<h2>Modo rescate</h2>"
+                     "<p>El firmware se reinici&oacute; de forma an&oacute;mala varias veces seguidas justo tras arrancar. "
+                     "Sensores, rel&eacute; (OFF) y MQTT est&aacute;n desactivados.</p>"
+                     "<p><a href=\"/update\">Actualizar firmware</a></p>"
+                     "<p><a href=\"/log\">Ver log</a> &middot; <a href=\"/api/crash\">/api/crash</a></p>"
+                     "<p><small>Si no se sube nada, reinicia solo a modo normal en 1 h (si no hay nadie conectado al AP).</small></p>"
+                     "</body></html>"));
+}
+
+/* ══════════════════════════════════════════════════════════
    Setup
    ══════════════════════════════════════════════════════════ */
 
@@ -2246,6 +2399,7 @@ void setup()
         gCrashInfo.reason = reason;
         gCrashInfo.exccause = (isCrash && ri) ? ri->exccause : 0;
         gCrashInfo.resetCount = isCrash ? (gPrevValid ? gPrevCrash.resetCount + 1 : 1) : 0;
+        gCrashInfo.fastCrashes = isCrash ? (gPrevValid ? gPrevCrash.fastCrashes + 1 : 1) : 0;
         gCrashInfo.crc = rtcCrc(gCrashInfo);
         ESP.rtcUserMemoryWrite(0, (uint32_t *)&gCrashInfo, sizeof(gCrashInfo));
 
@@ -2264,6 +2418,25 @@ void setup()
     digitalWrite(PIN_RELAY, RELAY_OFF);
     gExtractor = false;
     tLastSwitch = millis() - RELAY_MIN_OFF_MS; // permitir encender desde el arranque
+
+    /* ── Modo rescate: varios crashes seguidos nada más arrancar ──
+     * Solo AP + /update + OTA. No se toca I2C, config, sensores ni MQTT. */
+    if (gCrashInfo.fastCrashes >= RESCUE_CRASH_LIMIT)
+    {
+        gRescueMode = true;
+        LOG_PRINTF_P(PSTR("*** MODO RESCATE (%u crashes rápidos seguidos): solo AP + /update + OTA\n"),
+                     (unsigned)gCrashInfo.fastCrashes);
+        WiFi.persistent(false);
+        WiFi.hostname("extractor-esp");
+        startApMode();
+        webServer.on("/", handleRescueRoot);
+        webServer.on("/log", handleLog);
+        webServer.on("/api/crash", handleCrashApi);
+        httpUpdater.setup(&webServer, "/update");
+        webServer.begin();
+        setupOTA();
+        return;
+    }
 
     /* ── I2C ── */
     Wire.begin(D2, D1);    // SDA=D2(GPIO4), SCL=D1(GPIO5)
@@ -2297,6 +2470,7 @@ void setup()
         if (WiFi.status() == WL_CONNECTED)
         {
             gApMode = false;
+            tStaUp = millis();
             LOG_PRINT(F("WiFi OK: "));
             LOG_PRINTLN(WiFi.localIP().toString().c_str());
             LOG_PRINTF_P(PSTR("Heap libre tras WiFi: %u bytes\n"), ESP.getFreeHeap());
@@ -2341,6 +2515,7 @@ void setup()
     webServer.on("/testwifi", handleTestWifi);
     webServer.on("/testwifi/run", handleTestWifiRun);
     webServer.on("/testwifi/status", handleTestWifiStatus);
+    httpUpdater.setup(&webServer, "/update"); // GET = formulario, POST = subir firmware.bin
     webServer.begin();
     LOG_PRINTLN(F("WebServer iniciado en puerto 80."));
 
@@ -2382,6 +2557,31 @@ void setup()
    ══════════════════════════════════════════════════════════ */
 void loop()
 {
+    /* ── Modo rescate: solo atender AP, OTA y web ── */
+    if (gRescueMode)
+    {
+        dnsServer.processNextRequest();
+        ArduinoOTA.handle();
+        MDNS.update();
+        webServer.handleClient();
+        // Fallo transitorio: tras 1 h sin nadie en el AP, reintentar el arranque normal
+        if (millis() > RESCUE_MAX_MS && WiFi.softAPgetStationNum() == 0)
+            ESP.restart();
+        return;
+    }
+
+    /* ── Arranque estable: deja de contar como "crash rápido" ── */
+    if (!gBootStable && millis() > BOOT_STABLE_MS)
+    {
+        gBootStable = true;
+        if (gCrashInfo.fastCrashes != 0)
+        {
+            gCrashInfo.fastCrashes = 0;
+            gCrashInfo.crc = rtcCrc(gCrashInfo);
+            ESP.rtcUserMemoryWrite(0, (uint32_t *)&gCrashInfo, sizeof(gCrashInfo));
+        }
+    }
+
     /* ── Portal WiFiManager solicitado desde la web ── */
     if (gPortalRequested)
     {
@@ -2414,39 +2614,42 @@ void loop()
     {
         dnsServer.processNextRequest();
 
-        // AP permanente: conectar cada hora (NTP+MQTT). AP por fallo de WiFi: cada 3 min.
-        unsigned long tApInterval = modeAP ? INTERVAL_AP_RECONNECT_MQTT : INTERVAL_AP_RECONNECT;
-        if (millis() - tApReconnect >= tApInterval)
+        if (!modeAP)
         {
-            tApReconnect = millis();
-            LOG_PRINTLN(F("AP: probando reconexión WiFi..."));
-
-            // WIFI_AP_STA: mantenemos el AP activo mientras intentamos STA
-            WiFi.mode(WIFI_AP_STA);
-            WiFi.softAP(AP_SSID, SECRET_AP_PASS);
-            WiFi.begin();
-
-            unsigned long t = millis();
-            while (WiFi.status() != WL_CONNECTED && millis() - t < 10000UL)
+            // AP por fallo de WiFi: reintentos no bloqueantes con backoff 3→10→30→60 min
+            staRecoverTick();
+        }
+        else if (millis() - tApReconnect >= INTERVAL_AP_RECONNECT_MQTT)
+        {
+            // AP permanente: conectar cada hora (NTP+MQTT)
+            if (WiFi.softAPgetStationNum() > 0)
             {
-                dnsServer.processNextRequest();
-                delay(200);
-                yield();
+                // alguien usa el AP (web / flasheo): posponer 1 min
+                tApReconnect = millis() - INTERVAL_AP_RECONNECT_MQTT + STA_BUSY_RETRY_MS;
             }
-
-            if (WiFi.status() == WL_CONNECTED)
+            else
             {
-                LOG_PRINT(F("WiFi recuperado: "));
-                LOG_PRINTLN(WiFi.localIP().toString().c_str());
+                tApReconnect = millis();
+                LOG_PRINTLN(F("AP: ventana horaria de conexión (NTP+MQTT)..."));
 
-                if (!modeAP)
+                // WIFI_AP_STA: mantenemos el AP activo mientras intentamos STA
+                WiFi.mode(WIFI_AP_STA);
+                WiFi.softAP(AP_SSID, SECRET_AP_PASS);
+                WiFi.begin();
+
+                unsigned long t = millis();
+                while (WiFi.status() != WL_CONNECTED && millis() - t < 10000UL)
                 {
-                    LOG_PRINTLN(F("Reiniciando en modo normal..."));
-                    delay(500);
-                    ESP.restart();
+                    dnsServer.processNextRequest();
+                    delay(200);
+                    yield();
                 }
-                else
+
+                if (WiFi.status() == WL_CONNECTED)
                 {
+                    LOG_PRINT(F("WiFi recuperado: "));
+                    LOG_PRINTLN(WiFi.localIP().toString().c_str());
+
                     // 1) Hora: forzar petición SNTP inmediata y esperar hasta 10 s
                     uint32_t before = gSyncCount;
                     configTzTime(MY_TZ, MY_NTP_SERVER);
@@ -2459,6 +2662,8 @@ void loop()
                     LOG_PRINTLN(gSyncCount != before ? F("NTP: hora sincronizada.") : F("NTP: sin respuesta."));
 
                     // 2) MQTT: conectar (con reintentos), publicar y atender comandos ~5 s
+                    gMqttRetryMs = INTERVAL_RECONNECT; // el backoff del modo normal no aplica aquí
+                    tRecon = millis() - INTERVAL_RECONNECT;
                     unsigned long tm = millis(), tOk = 0;
                     while (millis() - tm < 15000UL)
                     {
@@ -2475,6 +2680,9 @@ void loop()
                             break;
                         delay(20);
                     }
+                    // disconnect() es limpio y NO dispara el last will: marcar offline a mano
+                    if (mqtt.connected())
+                        mqtt.publish(T_STATUS, "offline", true);
                     mqtt.disconnect();
                     delay(500);
 
@@ -2483,14 +2691,14 @@ void loop()
                     startApMode();
                     webServer.begin();
                 }
-            }
-            else
-            {
-                LOG_PRINTLN(F("Sin WiFi — continuando en modo AP."));
-                WiFi.mode(WIFI_AP);
-                WiFi.softAP(AP_SSID, SECRET_AP_PASS);
-                delay(100);
-                dnsServer.start(53, "*", WiFi.softAPIP());
+                else
+                {
+                    LOG_PRINTLN(F("Sin WiFi — continuando en modo AP."));
+                    WiFi.mode(WIFI_AP);
+                    WiFi.softAP(AP_SSID, SECRET_AP_PASS);
+                    delay(100);
+                    dnsServer.start(53, "*", WiFi.softAPIP());
+                }
             }
         }
     }
@@ -2518,7 +2726,15 @@ void loop()
         }
         else if (!gWtRunning)
         {
-            wifiWasLost = false;
+            if (wifiWasLost)
+            {
+                wifiWasLost = false;
+                tStaUp = millis(); // estabilidad medida desde la última caída
+            }
+            else if (gStaBackoffIdx != 0 && millis() - tStaUp >= STA_STABLE_MS)
+            {
+                gStaBackoffIdx = 0; // 10 min conectado seguidos
+            }
         }
         else
         {
